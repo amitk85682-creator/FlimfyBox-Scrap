@@ -11,6 +11,17 @@ def plugin():
 def test_plugin_properties(plugin):
     assert plugin.SITE_NAME == "CineJoy"
     assert plugin.TARGET_WEBSITE == "https://cinejoy.to"
+    assert plugin.MAX_CONCURRENCY == 1
+
+def test_cinejoy_title_cleanup(plugin):
+    # Fix 3: Restore CineJoy-specific title cleanup
+    # 940721-godzilla-minus-one-2023 -> Godzilla Minus One (2023)
+    title1 = plugin._get_clean_title_from_url("https://cinejoy.to/movie/940721-godzilla-minus-one-2023", True)
+    assert title1 == "Godzilla Minus One (2023)"
+    
+    # 27205-inception-2010 -> Inception (2010)
+    title2 = plugin._get_clean_title_from_url("https://cinejoy.to/movie/27205-inception-2010", True)
+    assert title2 == "Inception (2010)"
 
 @patch("main.DB_POOL_SIZE", 4)
 def test_cinejoy_site_config():

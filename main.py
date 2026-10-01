@@ -2173,7 +2173,8 @@ async def run_matrix_mode(plugin, bot_id, total_bots):
                     else route.continue_()
                 ),
             )
-            sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
+            site_concurrency = getattr(plugin, "MAX_CONCURRENCY", CONCURRENCY_LIMIT)
+            sem = asyncio.Semaphore(site_concurrency)
 
             done_in_run = 0
             for i in range(0, len(urls_to_scrape), BATCH_SIZE):
@@ -2312,7 +2313,8 @@ async def run_watchdog_mode(plugin):
                     else route.continue_()
                 ),
             )
-            sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
+            site_concurrency = getattr(plugin, "MAX_CONCURRENCY", CONCURRENCY_LIMIT)
+            sem = asyncio.Semaphore(site_concurrency)
 
             done_in_run = 0
             for i in range(0, len(watchdog_urls), BATCH_SIZE):

@@ -20,6 +20,7 @@ class SitePlugin(BaseSitePlugin):
     SITE_NAME = "CineJoy"
     TARGET_WEBSITE = "https://cinejoy.to"
     WATCHDOG_LIMIT = 50
+    MAX_CONCURRENCY = 1
 
     # ==================================================================
     # 1. URL DISCOVERY
@@ -79,6 +80,36 @@ class SitePlugin(BaseSitePlugin):
             print(f"❌ CineJoy discovery error: {e}", flush=True)
             return []
 
+    def _get_clean_title_from_url(self, url, is_movie):
+        """
+        CineJoy specific logic to clean numeric IDs from the title slug.
+        e.g. 940721-godzilla-minus-one-2023 -> godzilla minus one (2023)
+        """
+        import re
+        slug = url.rstrip('/').split('/')[-1]
+        slug_parts = slug.split('-')
+        
+        clean_words = []
+        year = ""
+        
+        for p in slug_parts:
+            # Skip the numeric TMDB/CineJoy ID at the start (usually > 3 digits)
+            if p.isdigit() and len(p) > 3 and p != slug_parts[-1]: 
+                continue
+            # Extract year
+            if re.match(r'^\d{4}$', p):
+                year = p
+                continue
+            clean_words.append(p)
+            
+        exact_title = " ".join(clean_words).title()
+        
+        # We will format this nicely so main.py's fix_movie_details can extract the year and type
+        # If it's a series, just appending the title is fine, Type will be set correctly.
+        if year:
+            return f"{exact_title} ({year})"
+        return exact_title
+
     # ==================================================================
     # 2. MOVIE DATA EXTRACTION
     # ==================================================================
@@ -92,14 +123,19 @@ class SitePlugin(BaseSitePlugin):
         page_type = 'Movies' if is_movie else 'Web Series'
 
         try:
-            # The page is already at the URL (main.py does the goto)
-            # but we need to wait for idle since we need to click the modal
-            # and main.py just waits for domcontentloaded.
-            # We'll do a small wait for safety.
+            print(f"   ⏳ Waiting for CineJoy page {url} to stabilize...", flush=True)
+            await page.wait_for_load_state("networkidle", timeout=60000)
             await page.wait_for_timeout(3000)
+            print("   ✅ CineJoy page ready", flush=True)
 
             print("🎯 Locating the VISIBLE Download button...", flush=True)
             dl_btn = page.locator('button[aria-label="Download"]:visible').first
+            
+            if await dl_btn.count() == 0:
+                print("   ❌ CineJoy extraction failed: Download button not found on page.", flush=True)
+                return None
+
+            print("   ✅ Download button found. Attempting to click...", flush=True)
 
             modal_opened = False
             for i in range(5):
@@ -115,8 +151,9 @@ class SitePlugin(BaseSitePlugin):
                     pass
 
             if not modal_opened:
-                raise Exception("Download modal did not open")
-
+                raise Exception("CineJoy extraction failed: download modal did not open")
+            
+            print("   ✅ Download modal opened", flush=True)
             await page.wait_for_timeout(1000)
             
             # Run the tested JS logic
@@ -245,8 +282,6 @@ class SitePlugin(BaseSitePlugin):
             if not isinstance(raw_cinejoy_data, list):
                 raise Exception(f"Invalid data returned from evaluation: {raw_cinejoy_data}")
 
-            # Pack raw entries for the bypass phase
-            # CineJoy doesn't have an intermediate server page, so we just pass the raw data
             raw_links = []
             for s_data in raw_cinejoy_data:
                 s_name = s_data.get('season', '')
@@ -260,9 +295,16 @@ class SitePlugin(BaseSitePlugin):
                             "url": link['url']
                         })
 
-            # The exact clean title parsing is deferred to main.py's fix_movie_details via URL slug
+            print(f"   ✅ Raw download entries found: {len(raw_links)}", flush=True)
+
+            if not raw_links:
+                raise Exception("CineJoy extraction failed: modal opened but zero download links found")
+
+            # Use CineJoy specific URL title parser
+            clean_raw_title = self._get_clean_title_from_url(url, is_movie)
+
             return {
-                "Raw_Title": "UNKNOWN_TITLE",
+                "Raw_Title": clean_raw_title,
                 "Type": page_type,
                 "raw_download_links": raw_links
             }
