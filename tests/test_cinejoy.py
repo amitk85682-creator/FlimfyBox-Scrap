@@ -116,3 +116,32 @@ def test_bypass_links_series(plugin):
     assert bypassed[0]["quality"] == "720p Subs"
     assert bypassed[0]["extra_info"] == "S01E02"
     assert bypassed[0]["direct_links"][0]["server_name"] == "Server2"
+
+
+def test_parse_cinejoy_spec_card_and_dedup(plugin):
+    raw_info = (
+        "WEB-DL | Dolby Atmos (DD+) | 5.1 | NetflixHEVCMulti-audio | 22.8 GB | "
+        "The.Mosquito.Bowl.2026.2160p.NF.WEB-DL.DUAL.DDP5.1.Atmos.H.265-4kHdHub.Com"
+    )
+    raw_links = [
+        {
+            "season": "Movie",
+            "episode": "Full Movie",
+            "raw_info": raw_info,
+            "url": "https://161cc26b6ea08e39f2714552ce321481.r2.cloudflarestorage.com/hax/abc123",
+        },
+        {
+            "season": "Movie",
+            "episode": "Full Movie",
+            "raw_info": raw_info,
+            "url": "https://161cc26b6ea08e39f2714552ce321481.r2.cloudflarestorage.com/hax/def456",
+        },
+    ]
+
+    bypassed = asyncio.run(plugin.bypass_links(None, None, raw_links))
+    assert len(bypassed) == 2
+    assert bypassed[0]["size"] == "22.8 GB"
+    assert "2160p" in bypassed[0]["quality"]
+    assert bypassed[0]["direct_links"][0]["server_name"] == "R2 (hax)"
+    assert bypassed[1]["direct_links"][0]["server_name"] == "R2 (hax) #2"
+

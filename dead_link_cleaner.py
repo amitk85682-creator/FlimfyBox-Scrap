@@ -31,6 +31,15 @@ HEADERS = {
 }
 
 
+async def _safe_close(resource, timeout=15.0):
+    if resource is None:
+        return
+    try:
+        await asyncio.wait_for(resource.close(), timeout=timeout)
+    except Exception:
+        pass
+
+
 async def check_link(session, context, file_id, url, title, sem, dead_ids):
     async with sem:
         if "pixel.hubcloud.cx" in url:
@@ -38,8 +47,9 @@ async def check_link(session, context, file_id, url, title, sem, dead_ids):
             dead_ids.append(file_id)
             return
 
+        req_timeout = aiohttp.ClientTimeout(total=10)
         try:
-            async with session.get(url, timeout=10) as resp:
+            async with session.get(url, timeout=req_timeout) as resp:
                 status = resp.status
                 content_type = resp.headers.get("Content-Type", "").lower()
 
@@ -54,29 +64,39 @@ async def check_link(session, context, file_id, url, title, sem, dead_ids):
         except Exception:
             pass
 
-        page = await context.new_page()
-        try:
-            await page.goto(url, timeout=30000, wait_until="domcontentloaded")
-            body_text = await page.evaluate("() => document.body.innerText.toLowerCase()")
+        dead_keywords = [
+            "file not found", "deleted", "no longer available",
+            "file has been removed", "returned to the void",
+            "ran out", "no one came", "unable to get download link",
+            "use another server",
+        ]
 
-            dead_keywords = [
-                "file not found", "deleted", "no longer available",
-                "file has been removed", "returned to the void",
-                "ran out", "no one came", "unable to get download link",
-                "use another server",
-            ]
+        for attempt in range(2):
+            page = await context.new_page()
+            try:
+                resp = await page.goto(url, timeout=30000, wait_until="domcontentloaded")
+                if resp and resp.status in (404, 410):
+                    print(f"[{CHUNK_INDEX}] DEAD (HTTP {resp.status}) | {title}")
+                    dead_ids.append(file_id)
+                    return
 
-            if any(kw in body_text for kw in dead_keywords):
-                print(f"[{CHUNK_INDEX}] DEAD (Text match) | {title}")
-                dead_ids.append(file_id)
-            else:
-                print(f"[{CHUNK_INDEX}] ALIVE (Web) | {title}")
+                body_text = await page.evaluate("() => document.body.innerText.toLowerCase()")
 
-        except Exception:
-            print(f"[{CHUNK_INDEX}] DEAD (Error/Timeout) | {title}")
-            dead_ids.append(file_id)
-        finally:
-            await page.close()
+                if any(kw in body_text for kw in dead_keywords):
+                    print(f"[{CHUNK_INDEX}] DEAD (Text match) | {title}")
+                    dead_ids.append(file_id)
+                else:
+                    print(f"[{CHUNK_INDEX}] ALIVE (Web) | {title}")
+                return
+
+            except Exception:
+                if attempt == 0:
+                    await asyncio.sleep(2)
+                    continue
+                # Do NOT permanently delete DB rows on transient timeouts/network errors
+                print(f"[{CHUNK_INDEX}] SKIP (Error/Timeout - kept) | {title}")
+            finally:
+                await _safe_close(page)
 
 
 async def clean_database_chunk():
@@ -112,6 +132,14 @@ async def clean_database_chunk():
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(user_agent=HEADERS["User-Agent"])
+        await context.route(
+            "**/*",
+            lambda route: (
+                route.abort()
+                if route.request.resource_type in ["image", "media", "font"]
+                else route.continue_()
+            ),
+        )
 
         async with aiohttp.ClientSession(headers=HEADERS) as session:
             sem = asyncio.Semaphore(15)
@@ -147,7 +175,8 @@ async def clean_database_chunk():
 
                 total_checked += len(batch)
 
-        await browser.close()
+        await _safe_close(context)
+        await _safe_close(browser)
 
     cur.close()
     read_conn.close()

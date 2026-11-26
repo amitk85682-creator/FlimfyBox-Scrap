@@ -63,6 +63,19 @@ class SitePlugin(BaseSitePlugin):
         seen = set()
         page = await context.new_page()
 
+        # Block heavy static assets during discovery crawling
+        try:
+            await page.route(
+                "**/*",
+                lambda route: (
+                    route.abort()
+                    if route.request.resource_type in ["image", "media", "font"]
+                    else route.continue_()
+                ),
+            )
+        except Exception:
+            pass
+
         # JS snippet reused on every page
         extract_js = (
             """() => {
@@ -100,64 +113,79 @@ class SitePlugin(BaseSitePlugin):
         page_num = 1
         consecutive_empty = 0
 
-        while page_num <= max_pages:
-            url = (
-                f"{self.TARGET_WEBSITE}/page/{page_num}/"
-                if page_num > 1
-                else f"{self.TARGET_WEBSITE}/"
-            )
-
-            try:
-                response = await page.goto(
-                    url, timeout=30000, wait_until="domcontentloaded"
+        try:
+            while page_num <= max_pages:
+                url = (
+                    f"{self.TARGET_WEBSITE}/page/{page_num}/"
+                    if page_num > 1
+                    else f"{self.TARGET_WEBSITE}/"
                 )
 
-                if response and response.status >= 400:
-                    consecutive_empty += 1
-                    if consecutive_empty >= 3:
-                        break
-                    page_num += 1
-                    continue
-
-                movies = await page.evaluate(extract_js)
-
-                if not movies:
-                    consecutive_empty += 1
-                    if consecutive_empty >= 3:
-                        print(
-                            f"   📄 No more movies after page {page_num}. "
-                            f"Stopping.",
-                            flush=True,
-                        )
-                        break
-                    page_num += 1
-                    continue
-
-                consecutive_empty = 0
-                new_count = 0
-                for m_url in movies:
-                    if m_url not in seen:
-                        seen.add(m_url)
-                        all_urls.append(m_url)
-                        new_count += 1
-
-                # Progress logging
-                if page_num % 50 == 0 or page_num <= 5:
-                    print(
-                        f"   📄 Page {page_num}: +{new_count} new "
-                        f"(Total: {len(all_urls)})",
-                        flush=True,
+                try:
+                    response = await page.goto(
+                        url, timeout=30000, wait_until="domcontentloaded"
                     )
 
-            except Exception as e:
-                print(f"   ⚠️ Page {page_num} error: {e}", flush=True)
-                consecutive_empty += 1
-                if consecutive_empty >= 5:
-                    break
+                    if response and response.status >= 400:
+                        consecutive_empty += 1
+                        if consecutive_empty >= 3:
+                            break
+                        page_num += 1
+                        continue
 
-            page_num += 1
+                    try:
+                        movies = await page.evaluate(extract_js)
+                    except Exception as eval_err:
+                        if "Execution context was destroyed" in str(eval_err):
+                            await page.wait_for_load_state(
+                                "domcontentloaded", timeout=15000
+                            )
+                            await page.wait_for_timeout(1000)
+                            movies = await page.evaluate(extract_js)
+                        else:
+                            raise
 
-        await page.close()
+                    if not movies:
+                        consecutive_empty += 1
+                        if consecutive_empty >= 3:
+                            print(
+                                f"   📄 No more movies after page {page_num}. "
+                                f"Stopping.",
+                                flush=True,
+                            )
+                            break
+                        page_num += 1
+                        continue
+
+                    consecutive_empty = 0
+                    new_count = 0
+                    for m_url in movies:
+                        if m_url not in seen:
+                            seen.add(m_url)
+                            all_urls.append(m_url)
+                            new_count += 1
+
+                    # Progress logging
+                    if page_num % 50 == 0 or page_num <= 5:
+                        print(
+                            f"   📄 Page {page_num}: +{new_count} new "
+                            f"(Total: {len(all_urls)})",
+                            flush=True,
+                        )
+
+                except Exception as e:
+                    print(f"   ⚠️ Page {page_num} error: {e}", flush=True)
+                    consecutive_empty += 1
+                    if consecutive_empty >= 5:
+                        break
+
+                page_num += 1
+        finally:
+            try:
+                await asyncio.wait_for(page.close(), timeout=15.0)
+            except Exception:
+                pass
+
         print(
             f"✅ Discovered {len(all_urls)} URLs across "
             f"{page_num - 1} pages!",
@@ -438,7 +466,10 @@ class SitePlugin(BaseSitePlugin):
             except Exception:
                 return None
             finally:
-                await page.close()
+                try:
+                    await asyncio.wait_for(page.close(), timeout=15.0)
+                except Exception:
+                    pass
 
         async def _bypass_hubcloud(ctx, hubdrive_url):
             """Navigate HubDrive → HubCloud → direct download servers."""
@@ -564,7 +595,10 @@ class SitePlugin(BaseSitePlugin):
             except Exception:
                 return None
             finally:
-                await page.close()
+                try:
+                    await asyncio.wait_for(page.close(), timeout=15.0)
+                except Exception:
+                    pass
 
         async def _process_single(raw_link):
             """Process one raw download link through the bypass chain."""
@@ -616,7 +650,10 @@ class SitePlugin(BaseSitePlugin):
                     f"   ⚠️ Bypass error ({target}): {e}", flush=True
                 )
             finally:
-                await bypass_ctx.close()
+                try:
+                    await asyncio.wait_for(bypass_ctx.close(), timeout=15.0)
+                except Exception:
+                    pass
 
             return {
                 "quality": quality,

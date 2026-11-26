@@ -1456,6 +1456,8 @@ def fenced_save_movie_to_db(data_dict, job_id: int, worker_id: str,
 
         # ── Step 6: Commit ────────────────────────────────────────────
         conn.commit()
+        if heartbeat_manager:
+            heartbeat_manager.unregister(job_id)
         cur.close()
         print(
             f"   ✅ DB Sync Complete (fenced): '{title}' "
@@ -1479,6 +1481,16 @@ def fenced_save_movie_to_db(data_dict, job_id: int, worker_id: str,
             except Exception:
                 pass
             release_db_connection(conn)
+
+
+async def _safe_close(resource, timeout=15.0):
+    """Close a Playwright page/context/browser without risking an infinite hang."""
+    if resource is None:
+        return
+    try:
+        await asyncio.wait_for(resource.close(), timeout=timeout)
+    except Exception:
+        pass
 
 
 # =====================================================================
@@ -1510,6 +1522,7 @@ async def run_discovery_mode(plugin, bot_id=1, total_bots=1,
     run_id = create_crawl_run(plugin.SITE_NAME, mode_label, bot_id, total_bots)
     counters = {"discovered": 0, "processed": 0, "inserted": 0,
                 "updated": 0, "skipped": 0, "failed": 0}
+    discovery_timeout = 1200 if is_watchdog else 3600
 
     try:
         async with async_playwright() as p:
@@ -1522,20 +1535,26 @@ async def run_discovery_mode(plugin, bot_id=1, total_bots=1,
                 ],
             )
             ctx = await browser.new_context(user_agent=USER_AGENT)
-
-            if is_watchdog:
-                all_urls = await plugin.get_all_urls(ctx, watchdog_mode=True)
-                urls = all_urls[: plugin.WATCHDOG_LIMIT]
-            else:
-                all_urls = await plugin.get_all_urls(ctx)
-                total = len(all_urls)
-                chunk_size = max(1, total // total_bots)
-                start_idx  = (bot_id - 1) * chunk_size
-                end_idx    = total if bot_id == total_bots else start_idx + chunk_size
-                urls = all_urls[start_idx:end_idx]
-
-            await ctx.close()
-            await browser.close()
+            try:
+                if is_watchdog:
+                    all_urls = await asyncio.wait_for(
+                        plugin.get_all_urls(ctx, watchdog_mode=True),
+                        timeout=discovery_timeout,
+                    )
+                    urls = all_urls[: plugin.WATCHDOG_LIMIT]
+                else:
+                    all_urls = await asyncio.wait_for(
+                        plugin.get_all_urls(ctx),
+                        timeout=discovery_timeout,
+                    )
+                    total = len(all_urls)
+                    chunk_size = max(1, total // total_bots)
+                    start_idx  = (bot_id - 1) * chunk_size
+                    end_idx    = total if bot_id == total_bots else start_idx + chunk_size
+                    urls = all_urls[start_idx:end_idx]
+            finally:
+                await _safe_close(ctx)
+                await _safe_close(browser)
 
         if not urls:
             print("No URLs discovered. Exiting.", flush=True)
@@ -1579,7 +1598,7 @@ async def run_discovery_mode(plugin, bot_id=1, total_bots=1,
         print(f"\nDiscovery complete.", flush=True)
 
     except Exception as exc:
-        finish_crawl_run(run_id, "failed", counters, error_message=str(exc))
+        finish_crawl_run(run_id, "failed", counters, error_message=str(exc) or type(exc).__name__)
         raise
 
 
@@ -1654,12 +1673,24 @@ async def run_worker_mode(plugin, max_jobs: int = 0):
             print(f"⚠️ Cleanup failed safely: {e}", flush=True)
             
         stats = get_queue_stats(conn)
-        print(f"Queue stats: {stats}", flush=True)
+        print(f"Queue stats (global): {stats}", flush=True)
+        try:
+            c_site = conn.cursor()
+            c_site.execute(
+                "SELECT status, COUNT(*) FROM crawl_jobs WHERE site_name = %s GROUP BY status;",
+                (plugin.SITE_NAME,),
+            )
+            site_stats = {r[0]: r[1] for r in c_site.fetchall()}
+            c_site.close()
+            print(f"Queue stats ({plugin.SITE_NAME}): {site_stats}", flush=True)
+        except Exception:
+            pass
     finally:
         release_db_connection(conn)
 
     sem = asyncio.Semaphore(MAX_ACTIVE)
     jobs_done = 0
+    job_timeout_secs = int(os.environ.get("JOB_TIMEOUT_SECONDS", "900"))
 
     async def process_one_job(job: dict):
         nonlocal jobs_done
@@ -1671,97 +1702,105 @@ async def run_worker_mode(plugin, max_jobs: int = 0):
         hb.register(job_id)
         print(f"\n📥 Worker claimed job {job_id}: {url}", flush=True)
 
-        conn_mark = None
         try:
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=[
-                        "--no-sandbox", "--disable-setuid-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-blink-features=AutomationControlled",
-                    ],
-                )
-                main_ctx = await browser.new_context(user_agent=USER_AGENT)
-                await main_ctx.route(
-                    "**/*",
-                    lambda route: (
-                        route.abort()
-                        if route.request.resource_type in ["image", "media", "font"]
-                        else route.continue_()
-                    ),
-                )
-                page = await main_ctx.new_page()
-
-                try:
-                    await page.goto(url, timeout=60000, wait_until="domcontentloaded")
-                    scraped_data = await plugin.extract_movie_data(page)
-                except Exception as exc:
-                    await page.close() if not page.is_closed() else None
-                    await main_ctx.close()
-                    await browser.close()
-                    err_msg = str(exc)
-                    conn_f = get_db_connection()
+            async def _scrape_job_phase():
+                async with async_playwright() as p:
+                    browser = await p.chromium.launch(
+                        headless=True,
+                        args=[
+                            "--no-sandbox", "--disable-setuid-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--disable-blink-features=AutomationControlled",
+                        ],
+                    )
+                    main_ctx = await browser.new_context(user_agent=USER_AGENT)
+                    page = None
                     try:
-                        new_status = fail_job(conn_f, job_id, w_id, err_msg)
-                    finally:
-                        release_db_connection(conn_f)
-                    print(f"   ❌ Page load/extract error for job {job_id}: {exc} → {new_status}", flush=True)
-                    counters["failed"] += 1
-                    return
-                finally:
-                    if not page.is_closed():
-                        await page.close()
+                        await main_ctx.route(
+                            "**/*",
+                            lambda route: (
+                                route.abort()
+                                if route.request.resource_type in ["image", "media", "font"]
+                                else route.continue_()
+                            ),
+                        )
+                        page = await main_ctx.new_page()
 
-                if not scraped_data:
-                    await main_ctx.close()
-                    await browser.close()
-                    conn_f = get_db_connection()
-                    try:
-                        fail_job(conn_f, job_id, w_id, "Plugin returned no data")
-                    finally:
-                        release_db_connection(conn_f)
-                    conn_mark = get_db_connection()
-                    try:
-                        mark_url_scraped(url, site, None, "no_links")
-                    finally:
-                        release_db_connection(conn_mark)
-                        conn_mark = None
-                    counters["skipped"] += 1
-                    return
+                        try:
+                            await page.goto(url, timeout=60000, wait_until="domcontentloaded")
+                            scraped_data = await plugin.extract_movie_data(page)
+                        except Exception as exc:
+                            err_msg = str(exc)
+                            conn_f = get_db_connection()
+                            try:
+                                new_status = fail_job(conn_f, job_id, w_id, err_msg)
+                            finally:
+                                release_db_connection(conn_f)
+                            print(f"   ❌ Page load/extract error for job {job_id}: {exc} → {new_status}", flush=True)
+                            counters["failed"] += 1
+                            return None, None
+                        finally:
+                            await _safe_close(page)
+                            page = None
 
-                raw_links = scraped_data.pop("raw_download_links", [])
-                if not raw_links:
-                    await main_ctx.close()
-                    await browser.close()
-                    conn_f = get_db_connection()
-                    try:
-                        fail_job(conn_f, job_id, w_id, "No download links found")
+                        if not scraped_data:
+                            print(f"   ⚠️ SKIP job {job_id}: Plugin returned no data for {url}", flush=True)
+                            conn_f = get_db_connection()
+                            try:
+                                fail_job(conn_f, job_id, w_id, "Plugin returned no data")
+                            finally:
+                                release_db_connection(conn_f)
+                            conn_mark_local = get_db_connection()
+                            try:
+                                mark_url_scraped(url, site, None, "no_links")
+                            finally:
+                                release_db_connection(conn_mark_local)
+                            counters["skipped"] += 1
+                            return None, None
+
+                        raw_links = scraped_data.pop("raw_download_links", [])
+                        if not raw_links:
+                            print(f"   ⚠️ SKIP job {job_id}: No download links found on {url}", flush=True)
+                            conn_f = get_db_connection()
+                            try:
+                                fail_job(conn_f, job_id, w_id, "No download links found")
+                            finally:
+                                release_db_connection(conn_f)
+                            await asyncio.to_thread(mark_url_scraped, url, site, None, "no_links")
+                            counters["skipped"] += 1
+                            return None, None
+
+                        # Bypass
+                        try:
+                            bypassed_links = await plugin.bypass_links(main_ctx, browser, raw_links)
+                        except Exception as exc:
+                            print(f"   ⚠️ Bypass exception for job {job_id}: {exc}", flush=True)
+                            bypassed_links = []
+
+                        bypassed_links = [b for b in bypassed_links if b.get("direct_links")]
+
+                        if not bypassed_links:
+                            print(f"   ⚠️ SKIP job {job_id}: No valid links after bypass for {url}", flush=True)
+                            conn_f = get_db_connection()
+                            try:
+                                fail_job(conn_f, job_id, w_id, "No valid links after bypass")
+                            finally:
+                                release_db_connection(conn_f)
+                            await asyncio.to_thread(mark_url_scraped, url, site, None, "no_links")
+                            counters["skipped"] += 1
+                            return None, None
+
+                        return scraped_data, bypassed_links
                     finally:
-                        release_db_connection(conn_f)
-                    await asyncio.to_thread(mark_url_scraped, url, site, None, "no_links")
-                    counters["skipped"] += 1
-                    return
+                        await _safe_close(page)
+                        await _safe_close(main_ctx)
+                        await _safe_close(browser)
 
-                # Bypass
-                try:
-                    bypassed_links = await plugin.bypass_links(main_ctx, browser, raw_links)
-                except Exception as exc:
-                    bypassed_links = []
-
-                bypassed_links = [b for b in bypassed_links if b.get("direct_links")]
-                await main_ctx.close()
-                await browser.close()
-
-                if not bypassed_links:
-                    conn_f = get_db_connection()
-                    try:
-                        fail_job(conn_f, job_id, w_id, "No valid links after bypass")
-                    finally:
-                        release_db_connection(conn_f)
-                    await asyncio.to_thread(mark_url_scraped, url, site, None, "no_links")
-                    counters["skipped"] += 1
-                    return
+            scraped_data, bypassed_links = await asyncio.wait_for(
+                _scrape_job_phase(), timeout=job_timeout_secs
+            )
+            if scraped_data is None:
+                return
 
             # Hash check
             new_link_hash = compute_link_hash(bypassed_links)
@@ -1818,10 +1857,11 @@ async def run_worker_mode(plugin, max_jobs: int = 0):
                 counters["failed"] += 1
 
         except Exception as exc:
-            print(f"   ❌ Unhandled worker error for job {job_id}: {exc}", flush=True)
+            err_msg = str(exc) or f"{type(exc).__name__} (job timeout {job_timeout_secs}s)"
+            print(f"   ❌ Unhandled worker error for job {job_id}: {err_msg}", flush=True)
             conn_f = get_db_connection()
             try:
-                fail_job(conn_f, job_id, w_id, str(exc))
+                fail_job(conn_f, job_id, w_id, err_msg)
             finally:
                 release_db_connection(conn_f)
             counters["failed"] += 1
@@ -1953,8 +1993,7 @@ async def scrape_and_save_movie(
             )
             return
         finally:
-            if not page.is_closed():
-                await page.close()
+            await _safe_close(page)
 
         if not scraped_data:
             print(
@@ -2094,12 +2133,16 @@ async def run_matrix_mode(plugin, bot_id, total_bots):
             # ── Phase 1: URL Discovery ────────────────────────────────────────────────────────────────────────────────────────────
             print("\nPhase 1: Discovering URLs...", flush=True)
             discovery_ctx = await browser.new_context(user_agent=USER_AGENT)
-            all_urls = await plugin.get_all_urls(discovery_ctx)
-            await discovery_ctx.close()
+            try:
+                all_urls = await asyncio.wait_for(
+                    plugin.get_all_urls(discovery_ctx), timeout=3600
+                )
+            finally:
+                await _safe_close(discovery_ctx)
 
             if not all_urls:
                 print("No URLs discovered. Exiting.", flush=True)
-                await browser.close()
+                await _safe_close(browser)
                 finish_crawl_run(run_id, "success", run_counters)
                 return
 
@@ -2153,7 +2196,7 @@ async def run_matrix_mode(plugin, bot_id, total_bots):
                     f"Bot #{bot_id}: Nothing new to scrape. All done!",
                     flush=True,
                 )
-                await browser.close()
+                await _safe_close(browser)
                 finish_crawl_run(run_id, "success", run_counters)
                 return
 
@@ -2217,8 +2260,8 @@ async def run_matrix_mode(plugin, bot_id, total_bots):
                     sitemap_hash,
                 )
 
-            await main_ctx.close()
-            await browser.close()
+            await _safe_close(main_ctx)
+            await _safe_close(browser)
 
         elapsed = time.time() - start_time
         print(
@@ -2270,12 +2313,17 @@ async def run_watchdog_mode(plugin):
             # -- Phase 1: URL Discovery --
             print("\nDiscovering latest URLs...", flush=True)
             discovery_ctx = await browser.new_context(user_agent=USER_AGENT)
-            all_urls = await plugin.get_all_urls(discovery_ctx, watchdog_mode=True)
-            await discovery_ctx.close()
+            try:
+                all_urls = await asyncio.wait_for(
+                    plugin.get_all_urls(discovery_ctx, watchdog_mode=True),
+                    timeout=1200,
+                )
+            finally:
+                await _safe_close(discovery_ctx)
 
             if not all_urls:
                 print("No URLs discovered. Exiting.", flush=True)
-                await browser.close()
+                await _safe_close(browser)
                 finish_crawl_run(run_id, "success", run_counters)
                 return
 
@@ -2353,8 +2401,8 @@ async def run_watchdog_mode(plugin):
                 done_in_run += len(batch)
                 run_counters["processed"] = done_in_run
 
-            await main_ctx.close()
-            await browser.close()
+            await _safe_close(main_ctx)
+            await _safe_close(browser)
 
         elapsed = time.time() - start_time
         print(

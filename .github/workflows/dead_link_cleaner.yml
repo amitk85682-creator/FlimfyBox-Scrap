@@ -8,7 +8,7 @@ on:
 jobs:
   parallel-cleaner:
     runs-on: ubuntu-latest
-    timeout-minutes: 360 
+    timeout-minutes: 90
     strategy:
       fail-fast: false   
       matrix:
@@ -17,18 +17,22 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
 
-      - name: Setup Python 3.10
-        uses: actions/setup-python@v4
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.11'
+          cache: 'pip'
 
       - name: Install Dependencies
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           pip install psycopg2-binary aiohttp nest_asyncio playwright
           playwright install chromium
-          playwright install-deps chromium
+          playwright install-deps chromium || playwright install-deps chromium
 
       - name: Run Cleaner Script
         env:

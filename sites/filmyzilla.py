@@ -91,9 +91,11 @@ class SitePlugin(BaseSitePlugin):
                                     url_loc is not None
                                     and url_loc.text
                                     and "/movie/" in url_loc.text
+                                    and url_loc.text not in urls_found
                                 ):
+                                    urls_found.add(url_loc.text)
                                     lm_elem = url_elem.find("ns:lastmod", ns)
-                                    lm = lm_elem.text if lm_elem is not None else ""
+                                    lm = lm_elem.text if (lm_elem is not None and lm_elem.text) else ""
                                     urls_with_meta.append((lm, url_loc.text))
                     except Exception as e:
                         print(
@@ -108,13 +110,22 @@ class SitePlugin(BaseSitePlugin):
                         url_loc is not None
                         and url_loc.text
                         and "/movie/" in url_loc.text
+                        and url_loc.text not in urls_found
                     ):
+                        urls_found.add(url_loc.text)
                         lm_elem = url_elem.find("ns:lastmod", ns)
-                        lm = lm_elem.text if lm_elem is not None else ""
+                        lm = lm_elem.text if (lm_elem is not None and lm_elem.text) else ""
                         urls_with_meta.append((lm, url_loc.text))
 
-            # Sort newest first (ISO date strings sort correctly lexicographically)
-            urls_with_meta.sort(reverse=True)
+            # Sort newest first: ISO lastmod if present, then numeric /movie/<id>/ descending.
+            # (FilmyZilla sitemaps omit <lastmod>, so URL string sort alone put /movie/998 before /movie/22577.)
+            def _sort_key(item):
+                lm, url = item
+                m = re.search(r"/movie/(\d+)/", url)
+                movie_id = int(m.group(1)) if m else 0
+                return (lm, movie_id, url)
+
+            urls_with_meta.sort(key=_sort_key, reverse=True)
             movie_links = [url for _, url in urls_with_meta]
             print(
                 f"✅ Discovered {len(movie_links)} movie URLs from sitemap!",
@@ -188,6 +199,18 @@ class SitePlugin(BaseSitePlugin):
 
                 let im = fullText.match(/iMDB Rating\s*:\s*([^\n]+)/i);
                 if (im) details.IMDb = im[1].trim();
+
+                // ── Series detection ────────────────────────────────
+                let pageUrlLower = (window.location.href || '').toLowerCase();
+                if (
+                    /web[\s\-]*series/i.test(details.Raw_Title) ||
+                    /\bseason\s*\d+/i.test(details.Raw_Title) ||
+                    /\bs\d{1,2}\b/i.test(details.Raw_Title) ||
+                    pageUrlLower.includes('web-series') ||
+                    /\/movie\/\d+\/.*?-s\d{1,2}-/i.test(pageUrlLower)
+                ) {
+                    details.Type = 'Web Series';
+                }
 
                 // ── Download quality links ──────────────────────────
                 let allLinks = Array.from(
@@ -297,7 +320,10 @@ class SitePlugin(BaseSitePlugin):
                     flush=True,
                 )
             finally:
-                await page.close()
+                try:
+                    await asyncio.wait_for(page.close(), timeout=15.0)
+                except Exception:
+                    pass
 
             return {
                 "quality": quality,

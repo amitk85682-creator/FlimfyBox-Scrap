@@ -14,6 +14,8 @@
 """
 
 import asyncio
+import re
+from urllib.parse import urlparse
 from sites.base import BaseSitePlugin
 
 class SitePlugin(BaseSitePlugin):
@@ -21,6 +23,15 @@ class SitePlugin(BaseSitePlugin):
     TARGET_WEBSITE = "https://cinejoy.to"
     WATCHDOG_LIMIT = 50
     MAX_CONCURRENCY = 1
+
+    @staticmethod
+    async def _safe_close(resource, timeout=15.0):
+        if resource is None:
+            return
+        try:
+            await asyncio.wait_for(resource.close(), timeout=timeout)
+        except Exception:
+            pass
 
     # ==================================================================
     # 1. URL DISCOVERY
@@ -35,6 +46,7 @@ class SitePlugin(BaseSitePlugin):
             return []
 
         print(f"📥 Fetching {self.SITE_NAME} homepage...", flush=True)
+        page = None
         try:
             page = await context.new_page()
             
@@ -46,7 +58,17 @@ class SitePlugin(BaseSitePlugin):
                     await route.continue_()
             await page.route("**/*", block_ads)
 
-            await page.goto(self.TARGET_WEBSITE, wait_until="networkidle", timeout=60000)
+            await page.goto(self.TARGET_WEBSITE, wait_until="domcontentloaded", timeout=30000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
+            try:
+                await page.locator('a[href*="/movie/"], a[href*="/series/"]').first.wait_for(
+                    state="attached", timeout=15000
+                )
+            except Exception:
+                pass
             
             # Lazy load
             await page.evaluate("window.scrollBy(0, 1500)")
@@ -67,8 +89,6 @@ class SitePlugin(BaseSitePlugin):
                 });
                 return Array.from(uniqueMovies);
             }''')
-
-            await page.close()
             
             if watchdog_mode:
                 movies_on_page = movies_on_page[:self.WATCHDOG_LIMIT]
@@ -79,6 +99,8 @@ class SitePlugin(BaseSitePlugin):
         except Exception as e:
             print(f"❌ CineJoy discovery error: {e}", flush=True)
             return []
+        finally:
+            await self._safe_close(page)
 
     def _get_clean_title_from_url(self, url, is_movie):
         """
@@ -124,12 +146,21 @@ class SitePlugin(BaseSitePlugin):
 
         try:
             print(f"   ⏳ Waiting for CineJoy page {url} to stabilize...", flush=True)
-            await page.wait_for_load_state("networkidle", timeout=60000)
-            await page.wait_for_timeout(3000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                # SPAs with analytics/keepalive often never hit networkidle despite full load
+                pass
+
+            dl_btn = page.locator('button[aria-label="Download"]:visible').first
+            try:
+                await dl_btn.wait_for(state="visible", timeout=20000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(1500)
             print("   ✅ CineJoy page ready", flush=True)
 
             print("🎯 Locating the VISIBLE Download button...", flush=True)
-            dl_btn = page.locator('button[aria-label="Download"]:visible').first
             
             if await dl_btn.count() == 0:
                 print("   ❌ CineJoy extraction failed: Download button not found on page.", flush=True)
@@ -156,35 +187,65 @@ class SitePlugin(BaseSitePlugin):
             print("   ✅ Download modal opened", flush=True)
             await page.wait_for_timeout(1000)
             
-            # Run the tested JS logic
-            raw_cinejoy_data = await page.evaluate('''async (isMovie) => {
+            # Run the tested JS logic (supports both legacy 'Download' text buttons and new icon-only external <a> rows)
+            raw_cinejoy_data = await page.evaluate(r'''async (isMovie) => {
                 const sleep = ms => new Promise(r => setTimeout(r, ms));
                 const results = [];
 
-                const modal = Array.from(document.querySelectorAll('div')).find(d => d.innerText && d.innerText.includes('Downloads for'));
+                const modal = Array.from(document.querySelectorAll('[role="dialog"], div'))
+                    .find(d => d.innerText && d.innerText.includes('Downloads for'));
                 if(!modal) return {error: "Modal container not found"};
+
+                const collectLinks = (excludeBtns = []) => {
+                    const epLinks = [];
+                    const seenUrls = new Set();
+                    const originHost = window.location.hostname;
+                    const candidates = Array.from(modal.querySelectorAll('a[href], button, [role="button"]'))
+                        .filter(b => {
+                            if (excludeBtns.includes(b)) return false;
+                            const href = b.href || '';
+                            if (!href || !href.startsWith('http')) return false;
+                            try {
+                                const h = new URL(href).hostname;
+                                if (h === originHost) return false;
+                            } catch (_) {}
+                            const txt = (b.innerText || '').trim();
+                            return b.tagName === 'A' || txt.includes('Download');
+                        });
+
+                    candidates.forEach(btn => {
+                        if (seenUrls.has(btn.href)) return;
+                        seenUrls.add(btn.href);
+
+                        const row = btn.closest('li') || btn.parentElement?.parentElement || btn.parentElement;
+                        const titleEl = row ? row.querySelector('[title]') : null;
+                        const titleHint = titleEl ? titleEl.getAttribute('title') : '';
+
+                        let rawInfoText = "";
+                        if (row && row.innerText && row.innerText.trim().length > 3) {
+                            rawInfoText = row.innerText.replace(/Download/ig, '').replace(/\n+/g, ' | ').trim();
+                        } else {
+                            let el = btn;
+                            rawInfoText = "Unknown Quality";
+                            for(let i=0; i<4; i++) {
+                                el = el.parentElement;
+                                if(el && el.innerText && el.innerText.length > 10) {
+                                    rawInfoText = el.innerText.replace(/Download/ig, '').replace(/\n+/g, ' | ').trim();
+                                    break;
+                                }
+                            }
+                        }
+                        if (titleHint && !rawInfoText.includes(titleHint)) {
+                            rawInfoText = `${rawInfoText} | ${titleHint}`;
+                        }
+                        epLinks.push({ raw_info: rawInfoText, url: btn.href });
+                    });
+                    return epLinks;
+                };
 
                 if(isMovie) {
                     await sleep(2000);
-                    const epLinks = [];
-                    const dlBtns = Array.from(modal.querySelectorAll('button, a, [role="button"]'))
-                                        .filter(b => b.innerText && b.innerText.includes('Download'));
-
-                    dlBtns.forEach(btn => {
-                        let el = btn;
-                        let rawInfoText = "Unknown Quality";
-                        for(let i=0; i<4; i++) {
-                            el = el.parentElement;
-                            if(el && el.innerText && el.innerText.length > 10) {
-                                rawInfoText = el.innerText.replace(/Download/ig, '').replace(/\\n/g, ' | ').trim();
-                                break;
-                            }
-                        }
-                        if (btn.href) {
-                            epLinks.push({ raw_info: rawInfoText, url: btn.href });
-                        }
-                    });
-
+                    const epLinks = collectLinks();
                     if(epLinks.length > 0) {
                         results.push({ season: "Movie", episodes: [{ episode: "Full Movie", links: epLinks }] });
                     }
@@ -249,24 +310,7 @@ class SitePlugin(BaseSitePlugin):
                         currentEOpts[e].click(); 
                         await sleep(2500); 
 
-                        const epLinks = [];
-                        const dlBtns = Array.from(modal.querySelectorAll('button, a, [role="button"]'))
-                                           .filter(b => b.innerText && b.innerText.includes('Download') && b !== seasonBtn && b !== episodeBtn);
-
-                        dlBtns.forEach(btn => {
-                            let el = btn;
-                            let rawInfoText = "Unknown Quality";
-                            for(let i=0; i<4; i++) {
-                                el = el.parentElement;
-                                if(el && el.innerText && el.innerText.length > 10) {
-                                    rawInfoText = el.innerText.replace(/Download/ig, '').replace(/\\n/g, ' | ').trim();
-                                    break;
-                                }
-                            }
-                            if (btn.href) {
-                                epLinks.push({ raw_info: rawInfoText, url: btn.href });
-                            }
-                        });
+                        const epLinks = collectLinks([seasonBtn, episodeBtn]);
 
                         if (epLinks.length > 0) {
                             seasonData.episodes.push({ episode: epName, links: epLinks });
@@ -321,6 +365,7 @@ class SitePlugin(BaseSitePlugin):
         No intermediate navigation needed. Parse raw_info and format it.
         """
         valid = []
+        seen_server_keys = {}
         for item in raw_links:
             try:
                 s_name = item.get("season", "")
@@ -328,12 +373,19 @@ class SitePlugin(BaseSitePlugin):
                 raw_info = item.get("raw_info", "")
                 url = item.get("url", "")
 
-                parsed_info = self._parse_cinejoy_raw_info(raw_info, s_name, e_name)
+                parsed_info = self._parse_cinejoy_raw_info(raw_info, s_name, e_name, url=url)
                 
                 # If Movie, leave extra_info blank. If Series, use parsed SxxEyy
-                # In CineJoy.txt, it relied on 'is_movie', we can infer by checking if season="Movie"
                 is_movie = (s_name == "Movie")
                 extra_tag = "" if is_movie else parsed_info["extra_info"]
+
+                # Disambiguate multiple distinct variants sharing the same (quality, server, ep)
+                srv_name = parsed_info["server_name"]
+                dedup_key = (parsed_info["quality"], srv_name, extra_tag)
+                count = seen_server_keys.get(dedup_key, 0) + 1
+                seen_server_keys[dedup_key] = count
+                if count > 1:
+                    srv_name = f"{srv_name} #{count}"
                 
                 # Add it to the final array
                 valid.append({
@@ -342,7 +394,7 @@ class SitePlugin(BaseSitePlugin):
                     "extra_info": extra_tag,
                     "direct_links": [
                         {
-                            "server_name": parsed_info["server_name"],
+                            "server_name": srv_name,
                             "url": url
                         }
                     ]
@@ -352,15 +404,47 @@ class SitePlugin(BaseSitePlugin):
         
         return valid
 
-    def _parse_cinejoy_raw_info(self, raw_info, season_text, episode_text):
-        """Internal helper to parse CineJoy's pipe-delimited button text."""
+    def _parse_cinejoy_raw_info(self, raw_info, season_text, episode_text, url=""):
+        """Internal helper to parse CineJoy's pipe-delimited button/row text."""
         parts = [p.strip() for p in raw_info.split('|') if p.strip()]
-        
-        server_name = parts[0] if len(parts) > 0 else "Unknown Server"
-        resolution = parts[1] if len(parts) > 1 else "HD"
-        size = parts[2] if len(parts) > 2 else ""
-        extra_tags = parts[3] if len(parts) > 3 else ""
-        
+        size_re = re.compile(r'^\d+(?:\.\d+)?\s*(?:TB|GB|MB)$', re.IGNORECASE)
+        res_re = re.compile(r'\b(2160p|4K|1080p|720p|480p|360p)\b', re.IGNORECASE)
+        spec_starts = {"web-dl", "webrip", "bluray", "hdrip", "hdtc", "camrip", "hdts"}
+
+        is_spec_card = (
+            len(parts) > 4
+            or (parts and parts[0].lower() in spec_starts)
+            or (len(parts) > 2 and parts[2] and not size_re.match(parts[2]) and any(size_re.match(p) for p in parts))
+        )
+
+        if is_spec_card:
+            size = next((p for p in parts if size_re.match(p)), "")
+            if not size:
+                m_sz = re.search(r'(\d+(?:\.\d+)?\s*(?:TB|GB|MB))', raw_info, re.IGNORECASE)
+                size = m_sz.group(1) if m_sz else ""
+
+            m_res = res_re.search(f"{raw_info} {url}")
+            resolution = m_res.group(1) if m_res else "HD"
+
+            host = urlparse(url).hostname or "" if url else ""
+            if "r2.cloudflarestorage.com" in host:
+                path_seg = urlparse(url).path.strip("/").split("/")[0]
+                server_name = f"R2 ({path_seg})" if path_seg else "R2"
+            elif host:
+                server_name = host
+            else:
+                server_name = parts[0] if parts else "Direct"
+
+            # Preserve spec tokens & release title hint so main.py detects WEB-DL / audio / codec
+            tag_parts = [p for p in parts if not size_re.match(p)]
+            quality_tag = f"{resolution} {' '.join(tag_parts)}".strip()
+        else:
+            server_name = parts[0] if len(parts) > 0 else "Unknown Server"
+            resolution = parts[1] if len(parts) > 1 else "HD"
+            size = parts[2] if len(parts) > 2 else ""
+            extra_tags = parts[3] if len(parts) > 3 else ""
+            quality_tag = f"{resolution} {extra_tags}".strip()
+
         s_num = ''.join(filter(str.isdigit, season_text))
         e_num = ''.join(filter(str.isdigit, episode_text))
         
@@ -369,7 +453,6 @@ class SitePlugin(BaseSitePlugin):
             s_str = "S00"
             
         ep_str = f"{s_str}E{int(e_num):02d}" if e_num else ""
-        quality_tag = f"{resolution} {extra_tags}".strip()
         
         return {
             "quality": quality_tag,

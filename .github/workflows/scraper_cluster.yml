@@ -76,13 +76,14 @@ jobs:
   setup:
     runs-on: ubuntu-latest
     outputs:
-      site_matrix:       ${{ steps.compute.outputs.site_matrix }}
-      bot_matrix:        ${{ steps.compute.outputs.bot_matrix }}
-      mode:              ${{ steps.compute.outputs.mode }}
-      total_bots:        ${{ steps.compute.outputs.total_bots }}
-      force_refresh:     ${{ steps.compute.outputs.force_refresh }}
+      site_matrix:        ${{ steps.compute.outputs.site_matrix }}
+      bot_matrix:         ${{ steps.compute.outputs.bot_matrix }}
+      mode:               ${{ steps.compute.outputs.mode }}
+      total_bots:         ${{ steps.compute.outputs.total_bots }}
+      force_refresh:      ${{ steps.compute.outputs.force_refresh }}
       discovery_watchdog: ${{ steps.compute.outputs.discovery_watchdog }}
-      max_worker_jobs:   ${{ steps.compute.outputs.max_worker_jobs }}
+      max_worker_jobs:    ${{ steps.compute.outputs.max_worker_jobs }}
+      timeout_minutes:    ${{ steps.compute.outputs.timeout_minutes }}
 
     steps:
       - name: Compute matrix dimensions
@@ -135,14 +136,24 @@ jobs:
           TOTAL="${{ github.event.inputs.total_bots || '5' }}"
           echo "total_bots=$TOTAL" >> "$GITHUB_OUTPUT"
 
-          if [ "$MODE" == "watchdog" ] || [ "$MODE" == "worker" ] || [ "$DISC_WD" == "true" ]; then
-            # Watchdog and worker only need 1 bot per site
+          if [ "$MODE" == "watchdog" ] || [ "$MODE" == "worker" ] || { [ "$MODE" == "discovery" ] && [ "$DISC_WD" == "true" ]; }; then
+            # Watchdog, worker, and watchdog-discovery only need 1 bot per site
             echo 'bot_matrix=[1]' >> "$GITHUB_OUTPUT"
           else
-            # Matrix / discovery mode: generate [1, 2, ..., N]
+            # Matrix / full discovery mode: generate [1, 2, ..., N]
             BOT_LIST=$(python3 -c "import json; print(json.dumps(list(range(1, int('$TOTAL')+1))))")
             echo "bot_matrix=$BOT_LIST" >> "$GITHUB_OUTPUT"
           fi
+
+          # ── Job timeout per mode (prevents 6-hour hang burns) ──────
+          if [ "$MODE" == "discovery" ] || [ "$MODE" == "watchdog" ]; then
+            TIMEOUT_MIN=30
+          elif [ "$MODE" == "worker" ]; then
+            TIMEOUT_MIN=120
+          else
+            TIMEOUT_MIN=360
+          fi
+          echo "timeout_minutes=$TIMEOUT_MIN" >> "$GITHUB_OUTPUT"
 
           # ── Dispatch Logging ───────────────────────────────────────
           echo "=========================================="
@@ -151,6 +162,7 @@ jobs:
           echo "Mode: $MODE"
           echo "Requested site: $SITE"
           echo "Resolved sites: [$RESOLVED]"
+          echo "Timeout minutes: $TIMEOUT_MIN"
           echo "=========================================="
 
   # ================================================================
@@ -159,7 +171,7 @@ jobs:
   scrape:
     needs: setup
     runs-on: ubuntu-latest
-    timeout-minutes: 360     # 6-hour GitHub Actions limit
+    timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout_minutes) }}
 
     strategy:
       fail-fast: false       # One site/bot failure must NOT kill others
@@ -170,20 +182,24 @@ jobs:
     steps:
       # ── Checkout ─────────────────────────────────────────────────
       - name: "📥 Checkout Code"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       # ── Python ───────────────────────────────────────────────────
       - name: "🐍 Setup Python 3.11"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+          cache: "pip"
 
       # ── Dependencies ─────────────────────────────────────────────
       - name: "📦 Install Dependencies"
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           pip install -r requirements.txt
           playwright install chromium
-          playwright install-deps chromium
+          playwright install-deps chromium || playwright install-deps chromium
 
       # ── Run ──────────────────────────────────────────────────────
       - name: "🚀 Run ${{ needs.setup.outputs.mode }} — ${{ matrix.site }} (Bot ${{ matrix.bot_id }})"
