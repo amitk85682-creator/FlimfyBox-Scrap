@@ -2,7 +2,7 @@
 =========================================================================
  sites/hdhub4u.py — HDHub4u Site Plugin
 =========================================================================
- Scraping rules for hdhub4u (currently new5.hdhub4u.cl).
+ Scraping rules for hdhub4u (currently new15.hdhub4u.cl).
 
  URL Discovery : Page-by-page crawling (no XML sitemap available)
  Data Extract  : JS evaluation for title, metadata, HubCloud links
@@ -14,12 +14,17 @@
 import asyncio
 import json
 import re
+from urllib.parse import urlparse
 from sites.base import BaseSitePlugin
 
 
 class SitePlugin(BaseSitePlugin):
     SITE_NAME = "HDHub4u"
-    TARGET_WEBSITE = "https://new5.hdhub4u.cl"
+    TARGET_WEBSITE = "https://new15.hdhub4u.cl"
+    FALLBACK_WEBSITES = [
+        "https://new17.hdhub4u.cl",
+        "https://new5.hdhub4u.cl",
+    ]
     WATCHDOG_LIMIT = 10  # Homepage shows fewer recent items
 
     # Safety cap: stop crawling after this many pages
@@ -112,13 +117,18 @@ class SitePlugin(BaseSitePlugin):
 
         page_num = 1
         consecutive_empty = 0
+        active_base = self.TARGET_WEBSITE.rstrip("/")
+        candidates = [active_base] + [
+            fb.rstrip("/") for fb in getattr(self, "FALLBACK_WEBSITES", []) if fb.rstrip("/") != active_base
+        ]
+        candidate_idx = 0
 
         try:
             while page_num <= max_pages:
                 url = (
-                    f"{self.TARGET_WEBSITE}/page/{page_num}/"
+                    f"{active_base}/page/{page_num}/"
                     if page_num > 1
-                    else f"{self.TARGET_WEBSITE}/"
+                    else f"{active_base}/"
                 )
 
                 try:
@@ -127,6 +137,11 @@ class SitePlugin(BaseSitePlugin):
                     )
 
                     if response and response.status >= 400:
+                        if page_num == 1 and candidate_idx + 1 < len(candidates):
+                            candidate_idx += 1
+                            active_base = candidates[candidate_idx]
+                            print(f"   ⚠️ Page 1 returned HTTP {response.status}, trying fallback {active_base}...", flush=True)
+                            continue
                         consecutive_empty += 1
                         if consecutive_empty >= 3:
                             break
@@ -144,6 +159,12 @@ class SitePlugin(BaseSitePlugin):
                             movies = await page.evaluate(extract_js)
                         else:
                             raise
+
+                    if page_num == 1 and movies:
+                        # Lock onto the resolved redirect host so pagination avoids repeat 302s
+                        parsed = urlparse(getattr(page, "url", "") or "")
+                        if parsed.scheme and parsed.netloc and "hdhub4u" in parsed.netloc.lower():
+                            active_base = f"{parsed.scheme}://{parsed.netloc}"
 
                     if not movies:
                         consecutive_empty += 1
@@ -175,6 +196,11 @@ class SitePlugin(BaseSitePlugin):
 
                 except Exception as e:
                     print(f"   ⚠️ Page {page_num} error: {e}", flush=True)
+                    if page_num == 1 and candidate_idx + 1 < len(candidates):
+                        candidate_idx += 1
+                        active_base = candidates[candidate_idx]
+                        print(f"   ⚠️ Trying fallback mirror: {active_base}", flush=True)
+                        continue
                     consecutive_empty += 1
                     if consecutive_empty >= 5:
                         break
