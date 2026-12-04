@@ -21,6 +21,7 @@ from sites.base import BaseSitePlugin
 class SitePlugin(BaseSitePlugin):
     SITE_NAME = "CineJoy"
     TARGET_WEBSITE = "https://cinejoy.to"
+    FALLBACK_WEBSITES = ["https://cinejoy.pk"]
     WATCHDOG_LIMIT = 150
     MAX_CONCURRENCY = 1
 
@@ -92,7 +93,7 @@ class SitePlugin(BaseSitePlugin):
             }'''
 
             async def _collect_page_urls(target_url, scroll_steps=2):
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
                 try:
                     await page.wait_for_load_state("networkidle", timeout=8000)
                 except Exception:
@@ -120,23 +121,52 @@ class SitePlugin(BaseSitePlugin):
                         stagnant = 0
                         prev_count = cur_count
 
-                return await page.evaluate(extract_links_js)
+                found = await page.evaluate(extract_links_js)
+                if not found:
+                    try:
+                        title = await page.title()
+                    except Exception:
+                        title = ""
+                    print(
+                        f"   ⚠️ 0 links on {page.url} (status={getattr(resp, 'status', None)}, title={title!r})",
+                        flush=True,
+                    )
+                return found
+
+            bases = [self.TARGET_WEBSITE.rstrip("/")] + [
+                fb.rstrip("/") for fb in getattr(self, "FALLBACK_WEBSITES", [])
+            ]
 
             if watchdog_mode:
-                urls = await _collect_page_urls(self.TARGET_WEBSITE, scroll_steps=2)
+                urls = []
+                for base in bases:
+                    try:
+                        urls = await _collect_page_urls(base, scroll_steps=2)
+                        if urls:
+                            break
+                    except Exception as base_err:
+                        print(f"   ⚠️ Base error ({base}): {base_err}", flush=True)
                 urls = urls[: self.WATCHDOG_LIMIT]
                 print(f"✅ Discovered {len(urls)} URLs (watchdog)!", flush=True)
                 return urls
 
             # Full deep discovery across homepage, categories, movies/series, and providers
-            base = self.TARGET_WEBSITE.rstrip("/")
-            discovered_routes = [f"{base}{p}" if p != "/" else self.TARGET_WEBSITE for p in self._FULL_CRAWL_PATHS]
+            base = bases[0]
+            home_urls = []
+            for candidate_base in bases:
+                base = candidate_base
+                try:
+                    home_urls = await _collect_page_urls(candidate_base, scroll_steps=3)
+                    if home_urls:
+                        break
+                except Exception as base_err:
+                    print(f"   ⚠️ Base error ({candidate_base}): {base_err}", flush=True)
+
+            discovered_routes = [f"{base}{p}" if p != "/" else base for p in self._FULL_CRAWL_PATHS]
             seen_routes = set(discovered_routes)
             all_urls = []
             seen_urls = set()
 
-            # Collect homepage links + discover all /category/ and /provider/ links dynamically
-            home_urls = await _collect_page_urls(self.TARGET_WEBSITE, scroll_steps=3)
             for u in home_urls:
                 if u not in seen_urls:
                     seen_urls.add(u)
