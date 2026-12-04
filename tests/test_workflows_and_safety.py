@@ -73,6 +73,44 @@ def test_cleaner_deletes_link_on_dead_text():
     asyncio.run(run())
 
 
+import job_queue
+
+
+def test_fix_movie_details_preserves_numeric_titles():
+    res_1917 = main.fix_movie_details(
+        {"Raw_Title": "1917 (2019) Hindi Dubbed Full Movie", "Type": "Movies"}
+    )
+    assert res_1917["Search_Query"] == "1917"
+    assert res_1917["Year"] == "2019"
+
+    res_inc = main.fix_movie_details(
+        {"Raw_Title": "Inception 2010 (2010) Hindi", "Type": "Movies"}
+    )
+    assert res_inc["Search_Query"] == "Inception"
+    assert res_inc["Year"] == "2010"
+
+
+def test_enqueue_jobs_bulk_batches_with_execute_values(monkeypatch):
+    captured = []
+
+    def fake_execute_values(cur, sql, argslist, page_size=500, fetch=True):
+        captured.append((list(argslist), page_size, fetch))
+        return [(i + 1,) for i in range(len(argslist))]
+
+    monkeypatch.setattr(job_queue, "execute_values", fake_execute_values)
+    conn = MagicMock()
+    jobs = [("FilmyZilla", f"https://example.com/m/{i}") for i in range(600)]
+    # Inject a duplicate URL to verify Python-side deduplication
+    jobs.append(("FilmyZilla", "https://example.com/m/0"))
+
+    inserted = job_queue.enqueue_jobs_bulk(conn, jobs, priority=100)
+    assert inserted == 600
+    assert len(captured) == 2
+    assert len(captured[0][0]) == 500
+    assert len(captured[1][0]) == 100
+    conn.commit.assert_called_once()
+
+
 def test_workflows_updated_and_broken_fix_db_removed():
     assert not os.path.exists(".github/workflows/fix_db.yml")
 
@@ -82,9 +120,10 @@ def test_workflows_updated_and_broken_fix_db_removed():
     assert "actions/setup-python@v6" in cluster
     assert "actions/checkout@v4" not in cluster
     assert "actions/setup-python@v5" not in cluster
-    assert 'if [ "$MODE" == "watchdog" ] || [ "$MODE" == "worker" ] || { [ "$MODE" == "discovery" ] && [ "$DISC_WD" == "true" ]; }; then' in cluster
+    assert 'cron: "23 1 * * *"' in cluster
+    assert 'if [ "$MODE" == "discovery" ]; then' in cluster
     assert "timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout_minutes) }}" in cluster
-    assert 'echo \'site_matrix=["filmyzilla","hdhub4u"]\'' in cluster
+    assert 'echo \'site_matrix=["filmyzilla","hdhub4u","cinejoy"]\'' in cluster
 
     with open(".github/workflows/dead_link_cleaner.yml", "r", encoding="utf-8") as f:
         cleaner = f.read()

@@ -1,4 +1,4 @@
-﻿"""
+"""
 =========================================================================
  job_queue.py - Phase B PostgreSQL-backed Job Queue
 =========================================================================
@@ -17,6 +17,7 @@ import psycopg2
 import psycopg2.extensions
 import psycopg2.errors
 from psycopg2 import OperationalError
+from psycopg2.extras import execute_values
 
 logger = logging.getLogger(__name__)
 
@@ -109,23 +110,31 @@ def enqueue_job(conn, site_name, url, job_type="extract_movie", priority=100):
 def enqueue_jobs_bulk(conn, jobs, job_type="extract_movie", priority=100):
     if not jobs:
         return 0
+    unique_jobs = list(dict.fromkeys(jobs))
     inserted = 0
     cur = conn.cursor()
     try:
-        for site_name, url in jobs:
-            cur.execute(
+        chunk_size = 500
+        for i in range(0, len(unique_jobs), chunk_size):
+            batch = [
+                (site_name, url, job_type, priority)
+                for site_name, url in unique_jobs[i : i + chunk_size]
+            ]
+            rows = execute_values(
+                cur,
                 """
                 INSERT INTO crawl_jobs (site_name, url, job_type, priority)
-                VALUES (%s, %s, %s, %s)
+                VALUES %s
                 ON CONFLICT (site_name, url, job_type)
                     WHERE status NOT IN ('completed', 'dead')
                 DO NOTHING
                 RETURNING id;
                 """,
-                (site_name, url, job_type, priority),
+                batch,
+                page_size=chunk_size,
+                fetch=True,
             )
-            if cur.fetchone():
-                inserted += 1
+            inserted += len(rows)
         conn.commit()
         return inserted
     finally:

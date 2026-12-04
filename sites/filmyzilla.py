@@ -12,6 +12,8 @@
 
 import asyncio
 import re
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlparse
 import requests
 import xml.etree.ElementTree as ET
 from sites.base import BaseSitePlugin
@@ -20,7 +22,7 @@ from sites.base import BaseSitePlugin
 class SitePlugin(BaseSitePlugin):
     SITE_NAME = "FilmyZilla"
     TARGET_WEBSITE = "https://www.filmyzilla63.com"
-    WATCHDOG_LIMIT = 50
+    WATCHDOG_LIMIT = 80
 
     HEADERS = {
         "User-Agent": (
@@ -132,10 +134,107 @@ class SitePlugin(BaseSitePlugin):
                 flush=True,
             )
 
+            # Deep full-site discovery: crawl every category & paginated page
+            # so older/non-sitemap movies across the entire site are covered too.
+            if not watchdog_mode:
+                cat_urls = await asyncio.to_thread(
+                    self._discover_category_movies, urls_found
+                )
+                if cat_urls:
+                    movie_links.extend(cat_urls)
+                    print(
+                        f"✅ {self.SITE_NAME} Full Catalog Discovery: {len(movie_links)} total movie URLs (+{len(cat_urls)} from categories)!",
+                        flush=True,
+                    )
+
         except Exception as e:
             print(f"❌ Sitemap fetch error: {e}", flush=True)
 
         return movie_links
+
+    def _discover_category_movies(self, seen_urls):
+        """Crawl all FilmyZilla category trees and pagination pages concurrently."""
+        try:
+            home_resp = requests.get(f"{self.TARGET_WEBSITE}/", headers=self.HEADERS, timeout=20)
+            if home_resp.status_code != 200:
+                return []
+            base_url = getattr(home_resp, "url", None) or self.TARGET_WEBSITE
+            parsed_base = urlparse(base_url)
+            root_base = f"{parsed_base.scheme}://{parsed_base.netloc}" if parsed_base.scheme and parsed_base.netloc else self.TARGET_WEBSITE
+
+            cat_seed = set()
+            for href in re.findall(r'href=["\']([^"\']*/category/\d+/[^"\']+)["\']', home_resp.text, re.I):
+                cat_seed.add(urljoin(root_base, href))
+
+            if not cat_seed:
+                return []
+
+            print(
+                f"🔍 {self.SITE_NAME}: Crawling {len(cat_seed)} category trees across all pages...",
+                flush=True,
+            )
+
+            def _fetch_html(target):
+                try:
+                    r = requests.get(target, headers=self.HEADERS, timeout=15)
+                    return target, r.text if r.status_code == 200 else ""
+                except Exception:
+                    return target, ""
+
+            page_urls_to_fetch = []
+            visited_cats = set(cat_seed)
+            extra_movies = set()
+
+            def _extract_movies(html):
+                for m_href in re.findall(r'href=["\']([^"\']*/movie/\d+/[^"\']+\.html)["\']', html, re.I):
+                    full = urljoin(root_base, m_href)
+                    if full not in seen_urls:
+                        extra_movies.add(full)
+
+            # Pass 1: inspect page 1 of every category for total pages + child subcategories
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                for cat_url, html in pool.map(_fetch_html, sorted(cat_seed)):
+                    if not html:
+                        continue
+                    _extract_movies(html)
+                    for sub_href in re.findall(r'href=["\']([^"\']*/category/\d+/[^"\']+)["\']', html, re.I):
+                        sub_full = urljoin(root_base, sub_href)
+                        if sub_full not in visited_cats:
+                            visited_cats.add(sub_full)
+
+                    nums = [int(n) for n in re.findall(r'/default/(\d+)\.html', html)]
+                    max_p = min(max(nums) if nums else 1, 300)
+                    base_cat = re.sub(r'/default/\d+\.html$', '', cat_url)
+                    for p_num in range(2, max_p + 1):
+                        page_urls_to_fetch.append(f"{base_cat}/default/{p_num}.html")
+
+                # Fetch child categories discovered on pass 1 (their page 1 + pagination)
+                new_subs = sorted(visited_cats - cat_seed)
+                for sub_url, html in pool.map(_fetch_html, new_subs):
+                    if not html:
+                        continue
+                    _extract_movies(html)
+                    nums = [int(n) for n in re.findall(r'/default/(\d+)\.html', html)]
+                    max_p = min(max(nums) if nums else 1, 300)
+                    base_cat = re.sub(r'/default/\d+\.html$', '', sub_url)
+                    for p_num in range(2, max_p + 1):
+                        page_urls_to_fetch.append(f"{base_cat}/default/{p_num}.html")
+
+                # Dedupe page URLs and fetch all remaining pagination pages concurrently
+                unique_pages = list(dict.fromkeys(page_urls_to_fetch))
+                for _, html in pool.map(_fetch_html, unique_pages):
+                    if html:
+                        _extract_movies(html)
+
+            # Sort extra movies newest-first by numeric ID
+            def _id_key(u):
+                m = re.search(r"/movie/(\d+)/", u)
+                return int(m.group(1)) if m else 0
+
+            return sorted(extra_movies, key=_id_key, reverse=True)
+        except Exception as e:
+            print(f"   ⚠️ Category crawl warning: {e}", flush=True)
+            return []
 
     # ==================================================================
     # 2. MOVIE DATA EXTRACTION

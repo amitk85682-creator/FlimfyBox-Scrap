@@ -21,8 +21,22 @@ from sites.base import BaseSitePlugin
 class SitePlugin(BaseSitePlugin):
     SITE_NAME = "CineJoy"
     TARGET_WEBSITE = "https://cinejoy.to"
-    WATCHDOG_LIMIT = 50
+    WATCHDOG_LIMIT = 150
     MAX_CONCURRENCY = 1
+
+    _FULL_CRAWL_PATHS = (
+        "/",
+        "/movies",
+        "/series",
+        "/category/movie/trending",
+        "/category/movie/popular",
+        "/category/movie/top_rated",
+        "/category/movie/now_playing",
+        "/category/tv/trending",
+        "/category/tv/top_rated",
+        "/category/tv/popular",
+        "/category/tv/on_the_air",
+    )
 
     @staticmethod
     async def _safe_close(resource, timeout=15.0):
@@ -38,18 +52,19 @@ class SitePlugin(BaseSitePlugin):
     # ==================================================================
     async def get_all_urls(self, context=None, watchdog_mode=False):
         """
-        Open homepage, scroll, and extract /movie/ and /series/ links,
-        excluding /category/ and /genre/ links. Deduplicates links.
+        Discover /movie/ and /series/ links from CineJoy.
+        Watchdog mode scans the homepage; full mode crawls homepage, movies,
+        series, categories, and providers with infinite-scroll expansion.
         """
         if context is None:
             print("❌ CineJoy requires a browser context for URL discovery.", flush=True)
             return []
 
-        print(f"📥 Fetching {self.SITE_NAME} homepage...", flush=True)
+        print(f"📥 Fetching {self.SITE_NAME} catalog...", flush=True)
         page = None
         try:
             page = await context.new_page()
-            
+
             # Block ads and unnecessary resources
             async def block_ads(route):
                 if route.request.resource_type in ["image", "media", "font"]:
@@ -58,43 +73,116 @@ class SitePlugin(BaseSitePlugin):
                     await route.continue_()
             await page.route("**/*", block_ads)
 
-            await page.goto(self.TARGET_WEBSITE, wait_until="domcontentloaded", timeout=30000)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=10000)
-            except Exception:
-                pass
-            try:
-                await page.locator('a[href*="/movie/"], a[href*="/series/"]').first.wait_for(
-                    state="attached", timeout=15000
-                )
-            except Exception:
-                pass
-            
-            # Lazy load
-            await page.evaluate("window.scrollBy(0, 1500)")
-            await page.wait_for_timeout(3000)
-
-            # Extract URLs
-            movies_on_page = await page.evaluate('''() => {
+            extract_links_js = '''() => {
                 let links = Array.from(document.querySelectorAll('a'));
-                let uniqueMovies = new Set();
+                let out = [];
+                let seen = new Set();
                 links.forEach(a => {
                     let href = a.href || '';
-                    if ((href.includes('/series/') || href.includes('/movie/')) && 
-                        !href.includes('/category/') && 
-                        !href.includes('/genre/') && 
-                        href.split('/').pop().length > 2) {
-                        uniqueMovies.add(href);
+                    if ((href.includes('/series/') || href.includes('/movie/')) &&
+                        !href.includes('/category/') &&
+                        !href.includes('/genre/') &&
+                        href.split('/').pop().length > 2 &&
+                        !seen.has(href)) {
+                        seen.add(href);
+                        out.push(href);
                     }
                 });
-                return Array.from(uniqueMovies);
-            }''')
-            
+                return out;
+            }'''
+
+            async def _collect_page_urls(target_url, scroll_steps=2):
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8000)
+                except Exception:
+                    pass
+                try:
+                    await page.locator('a[href*="/movie/"], a[href*="/series/"]').first.wait_for(
+                        state="attached", timeout=12000
+                    )
+                except Exception:
+                    pass
+
+                prev_count = 0
+                stagnant = 0
+                for _ in range(scroll_steps):
+                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    await page.wait_for_timeout(1500)
+                    cur_count = await page.evaluate(
+                        "() => document.querySelectorAll('a[href*=\"/movie/\"], a[href*=\"/series/\"]').length"
+                    )
+                    if cur_count <= prev_count:
+                        stagnant += 1
+                        if stagnant >= 2:
+                            break
+                    else:
+                        stagnant = 0
+                        prev_count = cur_count
+
+                return await page.evaluate(extract_links_js)
+
             if watchdog_mode:
-                movies_on_page = movies_on_page[:self.WATCHDOG_LIMIT]
-                
-            print(f"✅ Discovered {len(movies_on_page)} URLs!", flush=True)
-            return movies_on_page
+                urls = await _collect_page_urls(self.TARGET_WEBSITE, scroll_steps=2)
+                urls = urls[: self.WATCHDOG_LIMIT]
+                print(f"✅ Discovered {len(urls)} URLs (watchdog)!", flush=True)
+                return urls
+
+            # Full deep discovery across homepage, categories, movies/series, and providers
+            base = self.TARGET_WEBSITE.rstrip("/")
+            discovered_routes = [f"{base}{p}" if p != "/" else self.TARGET_WEBSITE for p in self._FULL_CRAWL_PATHS]
+            seen_routes = set(discovered_routes)
+            all_urls = []
+            seen_urls = set()
+
+            # Collect homepage links + discover all /category/ and /provider/ links dynamically
+            home_urls = await _collect_page_urls(self.TARGET_WEBSITE, scroll_steps=3)
+            for u in home_urls:
+                if u not in seen_urls:
+                    seen_urls.add(u)
+                    all_urls.append(u)
+
+            resolved_origin = base
+            try:
+                parsed_cur = urlparse(page.url or "")
+                if parsed_cur.scheme and parsed_cur.netloc:
+                    resolved_origin = f"{parsed_cur.scheme}://{parsed_cur.netloc}"
+            except Exception:
+                pass
+
+            extra_routes = await page.evaluate('''() => {
+                return Array.from(document.querySelectorAll('a[href]'))
+                    .map(a => a.href || '')
+                    .filter(h => (h.includes('/category/') || h.includes('/provider/')) && !h.includes('#'));
+            }''')
+            for r in extra_routes:
+                if r not in seen_routes:
+                    seen_routes.add(r)
+                    discovered_routes.append(r)
+
+            print(
+                f"🔍 {self.SITE_NAME}: Sweeping {len(discovered_routes)} sections on {resolved_origin}...",
+                flush=True,
+            )
+
+            for route_url in discovered_routes[1:]:
+                try:
+                    # Normalize route host to resolved origin if site redirected (e.g. cinejoy.to -> cinejoy.pk)
+                    if route_url.startswith(base):
+                        route_url = resolved_origin + route_url[len(base):]
+                    route_urls = await _collect_page_urls(route_url, scroll_steps=10)
+                    added = 0
+                    for u in route_urls:
+                        if u not in seen_urls:
+                            seen_urls.add(u)
+                            all_urls.append(u)
+                            added += 1
+                    print(f"   📄 {route_url}: +{added} new (Total: {len(all_urls)})", flush=True)
+                except Exception as route_err:
+                    print(f"   ⚠️ Route error ({route_url}): {route_err}", flush=True)
+
+            print(f"✅ Discovered {len(all_urls)} total {self.SITE_NAME} URLs!", flush=True)
+            return all_urls
 
         except Exception as e:
             print(f"❌ CineJoy discovery error: {e}", flush=True)

@@ -19,10 +19,11 @@
 name: "🚀 Universal Scraper Cluster"
 
 on:
-  # ── Scheduled: Phase B Continuous Operation ──────────────────────────────────
+  # ── Scheduled: Phase B Continuous Full-Site + Watchdog Operation ─────────────
   schedule:
-    - cron: "30 0,12 * * *"                  # Discovery: runs twice daily to populate queue
-    - cron: "0 0,3,6,9,12,15,18,21 * * *"    # Workers: drain queue continuously (every 3 hours)
+    - cron: "23 1 * * *"                    # Daily deep full-site discovery (entire site catalog)
+    - cron: "37 13 * * *"                   # Mid-day fast watchdog discovery (latest releases, priority=10)
+    - cron: "17 0,3,6,9,12,15,18,21 * * *"  # Workers: drain crawl_jobs every 3 hours (off-:00 to avoid cron drops)
 
   # ── Manual trigger with full control ───────────────────────────────
   workflow_dispatch:
@@ -91,7 +92,11 @@ jobs:
         run: |
           # ── Determine mode and scheduled flags ────────────────────────
           if [ "${{ github.event_name }}" == "schedule" ]; then
-            if [ "${{ github.event.schedule }}" == "30 0,12 * * *" ]; then
+            if [ "${{ github.event.schedule }}" == "23 1 * * *" ]; then
+              MODE="discovery"
+              FORCE="false"
+              DISC_WD="false"
+            elif [ "${{ github.event.schedule }}" == "37 13 * * *" ]; then
               MODE="discovery"
               FORCE="false"
               DISC_WD="true"
@@ -118,15 +123,9 @@ jobs:
           # ── Determine site list ────────────────────────────────────
           SITE="${{ github.event.inputs.site || 'all' }}"
           if [ "$SITE" == "all" ]; then
-            # TEMP PAUSE (Cloudflare Block): Removed "mkvcinemas" from the automated 'all' array.
-            # To re-enable MKVCinemas, add it back to this JSON array: 'site_matrix=["filmyzilla","hdhub4u","mkvcinemas"]'
-            if [ "${{ github.event_name }}" == "schedule" ]; then
-              echo 'site_matrix=["filmyzilla","hdhub4u"]' >> "$GITHUB_OUTPUT"
-              RESOLVED="filmyzilla, hdhub4u"
-            else
-              echo 'site_matrix=["filmyzilla","hdhub4u","cinejoy"]' >> "$GITHUB_OUTPUT"
-              RESOLVED="filmyzilla, hdhub4u, cinejoy"
-            fi
+            # TEMP PAUSE (Dead/Cloudflare Block): Keep "mkvcinemas" excluded while mkvcinemas.tl is unreachable.
+            echo 'site_matrix=["filmyzilla","hdhub4u","cinejoy"]' >> "$GITHUB_OUTPUT"
+            RESOLVED="filmyzilla, hdhub4u, cinejoy"
           else
             echo "site_matrix=[\"$SITE\"]" >> "$GITHUB_OUTPUT"
             RESOLVED="$SITE"
@@ -134,19 +133,36 @@ jobs:
 
           # ── Determine bot IDs ──────────────────────────────────────
           TOTAL="${{ github.event.inputs.total_bots || '5' }}"
-          echo "total_bots=$TOTAL" >> "$GITHUB_OUTPUT"
-
-          if [ "$MODE" == "watchdog" ] || [ "$MODE" == "worker" ] || { [ "$MODE" == "discovery" ] && [ "$DISC_WD" == "true" ]; }; then
-            # Watchdog, worker, and watchdog-discovery only need 1 bot per site
+          if [ "$MODE" == "discovery" ]; then
+            # Single deep/watchdog discovery bot per site avoids redundant target scraping
+            echo 'bot_matrix=[1]' >> "$GITHUB_OUTPUT"
+            TOTAL="1"
+          elif [ "$MODE" == "worker" ]; then
+            if [ "${{ github.event_name }}" == "schedule" ]; then
+              # 2 workers/site × 3 sites × DB_POOL_SIZE(4) = 24 connections (safe under Supavisor 60 cap)
+              echo 'bot_matrix=[1,2]' >> "$GITHUB_OUTPUT"
+              TOTAL="2"
+            else
+              echo 'bot_matrix=[1]' >> "$GITHUB_OUTPUT"
+              TOTAL="1"
+            fi
+          elif [ "$MODE" == "watchdog" ]; then
             echo 'bot_matrix=[1]' >> "$GITHUB_OUTPUT"
           else
-            # Matrix / full discovery mode: generate [1, 2, ..., N]
+            # Matrix mode: generate [1, 2, ..., N]
             BOT_LIST=$(python3 -c "import json; print(json.dumps(list(range(1, int('$TOTAL')+1))))")
             echo "bot_matrix=$BOT_LIST" >> "$GITHUB_OUTPUT"
           fi
+          echo "total_bots=$TOTAL" >> "$GITHUB_OUTPUT"
 
           # ── Job timeout per mode (prevents 6-hour hang burns) ──────
-          if [ "$MODE" == "discovery" ] || [ "$MODE" == "watchdog" ]; then
+          if [ "$MODE" == "discovery" ]; then
+            if [ "$DISC_WD" == "true" ]; then
+              TIMEOUT_MIN=30
+            else
+              TIMEOUT_MIN=60
+            fi
+          elif [ "$MODE" == "watchdog" ]; then
             TIMEOUT_MIN=30
           elif [ "$MODE" == "worker" ]; then
             TIMEOUT_MIN=120

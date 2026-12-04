@@ -367,7 +367,12 @@ def get_already_scraped_urls_bulk(site_name, url_list, chunk_size=10_000):
             chunk = url_list[i : i + chunk_size]
             cur.execute(
                 "SELECT url, link_hash FROM scraped_urls "
-                "WHERE site_name = %s AND url = ANY(%s)",
+                "WHERE site_name = %s AND url = ANY(%s) "
+                "AND ("
+                "  skip_reason = 'ok' OR skip_reason IS NULL "
+                "  OR (skip_reason = 'no_links' AND scraped_at > NOW() - INTERVAL '3 days') "
+                "  OR (skip_reason = 'dead' AND scraped_at > NOW() - INTERVAL '14 days')"
+                ")",
                 (site_name, chunk),
             )
             for row in cur.fetchall():
@@ -682,7 +687,9 @@ def fix_movie_details(scraped_data, movie_url=None):
             r"hdtc|camrip|x265|aac|download|free)\b"
         )
         search_query = re.sub(junk_re, "", search_query).strip()
-        search_query = re.sub(r"\b(19|20)\d{2}\b", "", search_query).strip()
+        stripped_year = re.sub(r"\b(19|20)\d{2}\b", "", search_query).strip()
+        if re.sub(r"[\(\)\[\]\-\s]+", "", stripped_year):
+            search_query = stripped_year
         search_query = re.sub(r"[\(\)\[\]\-]+", " ", search_query).strip()
         search_query = re.sub(r"\s+", " ", search_query).strip()
 

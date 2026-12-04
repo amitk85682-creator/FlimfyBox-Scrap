@@ -25,10 +25,98 @@ class SitePlugin(BaseSitePlugin):
         "https://new17.hdhub4u.cl",
         "https://new5.hdhub4u.cl",
     ]
-    WATCHDOG_LIMIT = 10  # Homepage shows fewer recent items
+    WATCHDOG_LIMIT = 80  # Cover full Page 1 + Page 2 of recent uploads
 
     # Safety cap: stop crawling after this many pages
     MAX_DISCOVERY_PAGES = 1200
+
+    _SKIP_URL_SUBSTRINGS = (
+        "/category/", "/page/", "/genre/", "/search/", "/tag/", "/wp-",
+        "/disclaimer", "/how-to-download", "/join-our-group", "/request-a-movie",
+        "/dmca", "/contact", "/privacy-policy", ".apk", ".zip", ".pdf",
+    )
+
+    @classmethod
+    def _is_valid_post_url(cls, href: str, base_host: str = "") -> bool:
+        if not href:
+            return False
+        lo = href.lower().strip()
+        if "hdhub4u" not in lo or any(s in lo for s in cls._SKIP_URL_SUBSTRINGS):
+            return False
+        parsed = urlparse(href)
+        path = parsed.path.strip("/")
+        if not path:
+            return False
+        if base_host and parsed.netloc and parsed.netloc.lower() == base_host.lower():
+            return len(path) > 2
+        return len(path) > 2
+
+    async def _discover_from_sitemaps(self, context, candidates):
+        """Fetch all XML post-sitemaps (newest first) for complete site coverage."""
+        req = getattr(context, "request", None)
+        if req is None:
+            return []
+
+        for base in candidates:
+            sm_index_url = f"{base}/sitemap.xml"
+            try:
+                resp = await req.get(sm_index_url, timeout=25000)
+                if not resp or resp.status >= 400:
+                    continue
+                xml_text = await resp.text()
+                post_maps = re.findall(
+                    r"<loc>\s*(https?://[^<\s]+post-sitemap\d*\.xml)\s*</loc>",
+                    xml_text,
+                    re.I,
+                )
+                if not post_maps:
+                    continue
+
+                # Order post-sitemap15 .. post-sitemap2 .. post-sitemap (newest batch first)
+                def _pm_num(u):
+                    m = re.search(r"post-sitemap(\d*)\.xml", u, re.I)
+                    return int(m.group(1)) if (m and m.group(1)) else 1
+
+                post_maps.sort(key=_pm_num, reverse=True)
+                print(
+                    f"🗺️ {self.SITE_NAME}: Found {len(post_maps)} post-sitemaps on {base}, scanning all...",
+                    flush=True,
+                )
+
+                entries = []
+                seen = set()
+                for pm_url in post_maps:
+                    try:
+                        pm_resp = await req.get(pm_url, timeout=25000)
+                        if not pm_resp or pm_resp.status >= 400:
+                            continue
+                        pm_text = await pm_resp.text()
+                        for block in re.findall(r"<url>(.*?)</url>", pm_text, re.S | re.I):
+                            loc_m = re.search(r"<loc>\s*(.*?)\s*</loc>", block, re.I)
+                            if not loc_m:
+                                continue
+                            loc = loc_m.group(1).strip()
+                            if loc in seen or not self._is_valid_post_url(loc):
+                                continue
+                            seen.add(loc)
+                            lm_m = re.search(r"<lastmod>\s*(.*?)\s*</lastmod>", block, re.I)
+                            lm = lm_m.group(1).strip() if lm_m else ""
+                            entries.append((lm, loc))
+                    except Exception as sm_err:
+                        print(f"   ⚠️ Sub-sitemap error ({pm_url}): {sm_err}", flush=True)
+
+                if entries:
+                    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    urls = [loc for _, loc in entries]
+                    print(
+                        f"✅ {self.SITE_NAME} Sitemap Discovery: {len(urls)} total URLs!",
+                        flush=True,
+                    )
+                    return urls
+            except Exception as idx_err:
+                print(f"   ⚠️ Sitemap index error ({sm_index_url}): {idx_err}", flush=True)
+
+        return []
 
     # Words that indicate navigation/category links (not movie posts)
     BAD_WORDS_JSON = json.dumps(
@@ -42,11 +130,11 @@ class SitePlugin(BaseSitePlugin):
     )
 
     # ==================================================================
-    # 1. URL DISCOVERY — Pagination-based crawling
+    # 1. URL DISCOVERY — Pagination + Full XML Sitemap Crawling
     # ==================================================================
     async def get_all_urls(self, context=None, watchdog_mode=False):
         """
-        Crawl site pages sequentially and extract movie post links.
+        Crawl site pages or XML sitemaps to extract movie/series post links.
         Requires a Playwright BrowserContext for JS-rendered pages.
         """
         if context is None:
@@ -56,8 +144,18 @@ class SitePlugin(BaseSitePlugin):
             )
             return []
 
-        # Optimization: In watchdog mode, only crawl the first 2 pages.
-        max_pages = 2 if watchdog_mode else self.MAX_DISCOVERY_PAGES
+        active_base = self.TARGET_WEBSITE.rstrip("/")
+        candidates = [active_base] + [
+            fb.rstrip("/") for fb in getattr(self, "FALLBACK_WEBSITES", []) if fb.rstrip("/") != active_base
+        ]
+
+        sitemap_urls = []
+        if not watchdog_mode:
+            sitemap_urls = await self._discover_from_sitemaps(context, candidates)
+
+        # Crawl homepage + Page 2 first (catches ultra-fresh posts immediately);
+        # in non-watchdog fallback without sitemap, crawl up to MAX_DISCOVERY_PAGES.
+        max_pages = 2 if (watchdog_mode or sitemap_urls) else self.MAX_DISCOVERY_PAGES
 
         print(
             f"📥 Crawling {self.SITE_NAME} pages for URLs (Max Pages: {max_pages})...",
@@ -103,7 +201,12 @@ class SitePlugin(BaseSitePlugin):
                     !href.includes('/category/') &&
                     !href.includes('/page/') &&
                     !href.includes('/genre/') &&
-                    !href.includes('/search/')
+                    !href.includes('/search/') &&
+                    !href.endsWith('.apk') &&
+                    !href.includes('/disclaimer') &&
+                    !href.includes('/how-to-download') &&
+                    !href.includes('/join-our-group') &&
+                    !href.includes('/request-a-movie')
                 ) {
                     if (!urls.has(href)) {
                         urls.add(href);
@@ -212,9 +315,15 @@ class SitePlugin(BaseSitePlugin):
             except Exception:
                 pass
 
+        for s_url in sitemap_urls:
+            if s_url not in seen:
+                seen.add(s_url)
+                all_urls.append(s_url)
+
         print(
             f"✅ Discovered {len(all_urls)} URLs across "
-            f"{page_num - 1} pages!",
+            f"{page_num - 1} pages"
+            + (f" (+ {len(sitemap_urls)} from sitemaps)!" if sitemap_urls else "!"),
             flush=True,
         )
         return all_urls
@@ -318,8 +427,8 @@ class SitePlugin(BaseSitePlugin):
                 let results = [];
                 let kw = [
                     'hubdrive', 'hubcloud', 'hubcdn',
-                    'greenmountmotors', 'inventoryidea',
-                    'indishare', 'sendit', 'clicknupload',
+                    'greenmotors', 'greenmountmotors', 'inventoryidea',
+                    'hblinks', 'indishare', 'sendit', 'clicknupload',
                     'upload.mn', 'openload', 'bdupload',
                     '9xupload', 'uploadbaz', 'upfile',
                     'more download links', '9xplay'
@@ -626,6 +735,29 @@ class SitePlugin(BaseSitePlugin):
                 except Exception:
                     pass
 
+        async def _bypass_hblinks(ctx, hblinks_url):
+            """Extract HubDrive/HubCloud URL directly from an hblinks archive page."""
+            page = await ctx.new_page()
+            try:
+                await page.goto(hblinks_url, timeout=45000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(3000)
+                return await page.evaluate(
+                    """() => {
+                    let a = Array.from(document.querySelectorAll('a')).find(a =>
+                        (a.href || '').toLowerCase().includes('hubdrive') ||
+                        (a.href || '').toLowerCase().includes('hubcloud')
+                    );
+                    return a ? a.href : null;
+                }"""
+                )
+            except Exception:
+                return None
+            finally:
+                try:
+                    await asyncio.wait_for(page.close(), timeout=15.0)
+                except Exception:
+                    pass
+
         async def _process_single(raw_link):
             """Process one raw download link through the bypass chain."""
             target = raw_link["url"]
@@ -645,6 +777,7 @@ class SitePlugin(BaseSitePlugin):
                 if any(
                     kw in target
                     for kw in [
+                        "greenmotors",
                         "greenmountmotors",
                         "inventoryidea",
                         "hubcdn",
@@ -662,6 +795,15 @@ class SitePlugin(BaseSitePlugin):
                         direct_links = [
                             {"server_name": "Direct", "url": med}
                         ]
+
+                elif "hblinks" in target:
+                    med = await _bypass_hblinks(bypass_ctx, target)
+                    if med and ("hubcloud" in med or "hubdrive" in med):
+                        chain = await _bypass_hubcloud(bypass_ctx, med)
+                        if chain and isinstance(chain, list):
+                            direct_links = chain
+                    elif med:
+                        direct_links = [{"server_name": "Direct", "url": med}]
 
                 elif any(
                     kw in target for kw in ["hubdrive", "hubcloud"]
