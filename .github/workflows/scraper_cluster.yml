@@ -226,6 +226,7 @@ jobs:
           DB_POOL_SIZE:         "4"
           DISCOVERY_WATCHDOG:   ${{ needs.setup.outputs.discovery_watchdog }}
           MAX_WORKER_JOBS:      ${{ needs.setup.outputs.max_worker_jobs }}
+          MAX_RUN_TIME_SECONDS: ${{ needs.setup.outputs.mode == 'worker' && '6000' || '20700' }}
           PYTHONUNBUFFERED:     "1"
         run: |
           echo "🚀 STARTING SCRAPER"

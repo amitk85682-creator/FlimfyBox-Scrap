@@ -70,8 +70,10 @@ DATABASE_URL  = os.environ.get("DATABASE_URL", "")
 TMDB_API_KEY  = os.environ.get("TMDB_API_KEY", "")
 FORCE_REFRESH = os.environ.get("FORCE_REFRESH", "false").lower() == "true"
 
-# GitHub Actions has a 6-hour limit; stop gracefully well before that
-MAX_RUN_TIME_SECONDS = (5 * 3600) + (45 * 60)   # 5 h 45 min
+# GitHub Actions has a 6-hour limit; allow per-mode override (e.g. 6000s for 2h GHA workers)
+MAX_RUN_TIME_SECONDS = int(
+    os.environ.get("MAX_RUN_TIME_SECONDS", str((5 * 3600) + (45 * 60)))
+)
 
 # Max simultaneous movie-scraping coroutines
 CONCURRENCY_LIMIT = 10
@@ -346,12 +348,21 @@ def compute_sitemap_hash(urls):
     return hashlib.md5("|".join(sorted(urls)).encode()).hexdigest()
 
 
+def _normalize_url_path(url: str) -> str:
+    """Return normalized path(+query) so rotating mirror domains match in dedup."""
+    parsed = urllib.parse.urlparse((url or "").strip())
+    path = parsed.path.rstrip("/")
+    if parsed.query:
+        return f"{path}?{parsed.query}"
+    return path
+
+
 def get_already_scraped_urls_bulk(site_name, url_list, chunk_size=10_000):
     """
     Single-round-trip check: which URLs have already been scraped?
 
-    Queries in chunks of `chunk_size` to handle very large URL lists
-    (50 lakh+) without hitting psycopg2 parameter limits.
+    Matches both exact URLs and mirror-agnostic normalized paths so rotating
+    mirror domains (e.g. filmyzilla09 -> filmyzilla94) still deduplicate cleanly.
 
     Returns:
         dict {url -> link_hash}   (link_hash is None for no-link URLs)
@@ -363,21 +374,32 @@ def get_already_scraped_urls_bulk(site_name, url_list, chunk_size=10_000):
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        for i in range(0, len(url_list), chunk_size):
-            chunk = url_list[i : i + chunk_size]
-            cur.execute(
-                "SELECT url, link_hash FROM scraped_urls "
-                "WHERE site_name = %s AND url = ANY(%s) "
-                "AND ("
-                "  skip_reason = 'ok' OR skip_reason IS NULL "
-                "  OR (skip_reason = 'no_links' AND scraped_at > NOW() - INTERVAL '3 days') "
-                "  OR (skip_reason = 'dead' AND scraped_at > NOW() - INTERVAL '14 days')"
-                ")",
-                (site_name, chunk),
-            )
-            for row in cur.fetchall():
-                result[row[0]] = row[1]
+        cur.execute(
+            "SELECT url, link_hash FROM scraped_urls "
+            "WHERE site_name = %s "
+            "AND ("
+            "  skip_reason = 'ok' OR skip_reason IS NULL "
+            "  OR (skip_reason = 'no_links' AND scraped_at > NOW() - INTERVAL '3 days') "
+            "  OR (skip_reason = 'dead' AND scraped_at > NOW() - INTERVAL '14 days')"
+            ")",
+            (site_name,),
+        )
+        exact_map = {}
+        path_map = {}
+        for db_url, lhash in cur.fetchall():
+            exact_map[db_url] = lhash
+            p = _normalize_url_path(db_url)
+            if len(p) > 1 and p not in path_map:
+                path_map[p] = lhash
         cur.close()
+
+        for u in url_list:
+            if u in exact_map:
+                result[u] = exact_map[u]
+            else:
+                p = _normalize_url_path(u)
+                if len(p) > 1 and p in path_map:
+                    result[u] = path_map[p]
     except Exception as e:
         print(f"⚠️ Bulk URL check error: {e}", flush=True)
     finally:

@@ -111,6 +111,30 @@ def test_enqueue_jobs_bulk_batches_with_execute_values(monkeypatch):
     conn.commit.assert_called_once()
 
 
+def test_mirror_agnostic_scraped_url_dedup(monkeypatch):
+    fake_cur = MagicMock()
+    fake_cur.fetchall.return_value = [
+        ("https://www.filmyzilla09.com/movie/22541/Sundaram.html", "hash123"),
+        ("https://cinejoy.to/movie/940721-godzilla-2023", None),
+    ]
+    fake_conn = MagicMock()
+    fake_conn.cursor.return_value = fake_cur
+
+    monkeypatch.setattr(main, "get_db_connection", lambda: fake_conn)
+    monkeypatch.setattr(main, "release_db_connection", lambda c: None)
+
+    queried = [
+        "https://www.filmyzilla94.com/movie/22541/Sundaram.html",
+        "https://cinejoy.pk/movie/940721-godzilla-2023",
+        "https://www.filmyzilla94.com/movie/99999/Brand-New.html",
+    ]
+    res = main.get_already_scraped_urls_bulk("FilmyZilla", queried)
+    assert res == {
+        "https://www.filmyzilla94.com/movie/22541/Sundaram.html": "hash123",
+        "https://cinejoy.pk/movie/940721-godzilla-2023": None,
+    }
+
+
 def test_workflows_updated_and_broken_fix_db_removed():
     assert not os.path.exists(".github/workflows/fix_db.yml")
 
